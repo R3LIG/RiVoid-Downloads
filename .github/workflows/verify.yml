@@ -1,0 +1,123 @@
+name: Verify Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      website:
+        description: Check the public download page before installing
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      VERSION: '1.9.118'
+      EXPECTED_SHA: '772c70524c3878be3c722695b504f3bd01301843c874cffa675d091d44f4960f'
+      EXPECTED_BYTES: '760651567'
+      EXPECTED_APP: '5f1191486c20510c22c6dec0975616eb4aeef624942b072fa9539dfceac06b4a'
+      EXPECTED_EXE: '526099c13496e9a1635efe641c8d614986e2c20bd76eef9aa94df3e11f177b5a'
+      WEBSITE: ${{ inputs.website }}
+    steps:
+      - name: Download without credentials and compare SHA-256
+        shell: pwsh
+        run: |
+          $file = "RiVoid-Setup-$env:VERSION-Windows-x64.exe"
+          $url = "https://github.com/R3LIG/RiVoid-Downloads/releases/download/v$env:VERSION-preview.1/$file"
+          if ($env:WEBSITE -eq 'true') {
+            $page = Invoke-WebRequest 'https://nexora.r3ligofficial.workers.dev/download'
+            $links = @($page.Links | Where-Object { $_.'data-public' -eq 'windows' })
+            if ($links.Count -ne 1 -or $links[0].href -cne $url -or !$page.Content.Contains($env:EXPECTED_SHA)) {
+              throw 'Unexpected website download or digest'
+            }
+            $url = $links[0].href
+          }
+          curl.exe --fail --location --proto '=https' --retry 2 --output $file $url
+          if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+          if ((Get-Item -LiteralPath $file).Length -ne [long]$env:EXPECTED_BYTES) { throw 'Length mismatch' }
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
+          if ($sha -ne $env:EXPECTED_SHA) { throw 'SHA-256 mismatch' }
+          Write-Output "Verified $file  SHA-256 $sha"
+      - name: Install, launch, check Settings, reinstall and uninstall
+        shell: pwsh
+        run: |
+          $installer = Join-Path $PWD "RiVoid-Setup-$env:VERSION-Windows-x64.exe"
+          $folder = Join-Path $env:LOCALAPPDATA 'Programs\nexora-desktop'
+          $exe = Join-Path $folder 'Nexora.exe'
+          $keys = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+          function Get-RiVoidRegistration {
+            Get-ItemProperty $keys | Where-Object DisplayName -Match '^RiVoid( \d+\.\d+\.\d+)?$'
+          }
+          if ((Test-Path $folder) -or (Get-RiVoidRegistration)) { throw 'Expected a clean machine' }
+          function Install-RiVoid {
+            $setup = Start-Process -FilePath $installer -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+            if ($setup.ExitCode -ne 0) { throw "Setup exit $($setup.ExitCode)" }
+            $registered = @(Get-RiVoidRegistration)
+            if ($registered.Count -ne 1 -or $registered[0].DisplayVersion -ne $env:VERSION) { throw 'Wrong registration' }
+            if (!(Test-Path $exe) -or !(Test-Path "$folder\resources\app.asar")) { throw 'Missing application' }
+            if ((Get-FileHash -LiteralPath $exe).Hash -ne $env:EXPECTED_EXE -or
+                (Get-FileHash -LiteralPath "$folder\resources\app.asar").Hash -ne $env:EXPECTED_APP) {
+              throw 'Installed application differs from the tested package'
+            }
+            $shortcut = Get-ChildItem "$env:APPDATA\Microsoft\Windows\Start Menu\Programs" -Filter 'RiVoid.lnk' -Recurse
+            if (!$shortcut) { throw 'Start menu entry missing' }
+            Write-Output "Windows registered RiVoid $($registered[0].DisplayVersion) and created a Start shortcut."
+          }
+          function Test-RiVoidLaunch {
+            $profile = Join-Path $env:RUNNER_TEMP 'rivoid-check'
+            $portFile = Join-Path $profile 'DevToolsActivePort'
+            if (Test-Path $portFile) { Remove-Item -LiteralPath $portFile }
+            $app = Start-Process -FilePath $exe -ArgumentList "--user-data-dir=""$profile"" --remote-debugging-port=0" -PassThru
+            try {
+              for ($i=0; $i -lt 90 -and !(Test-Path $portFile); $i++) { Start-Sleep 1 }
+              if (!(Test-Path $portFile)) { throw 'Could not start installed app' }
+              $env:APP_PORT = Get-Content -LiteralPath $portFile -First 1
+              @'
+              const sleep = ms => new Promise(done => setTimeout(done,ms));
+              const check = async () => {
+                const targets = await (await fetch('http://127.0.0.1:'+process.env.APP_PORT+'/json/list')).json();
+                const page = targets.find(t=>t.type==='page' && t.url.startsWith('nexora://workspace/'));
+                if (!page) return false;
+                const socket = new WebSocket(page.webSocketDebuggerUrl);
+                try {
+                  const result = await new Promise((resolve,reject)=>{
+                    const timeout=setTimeout(()=>reject(Error('No response from UI')),15000);
+                    socket.onopen=()=>socket.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{
+                      expression:"(()=>{if(!document.querySelector('#rvStartup')?.hidden)return '';document.querySelector('#settings')?.click();return document.querySelector('#settingsVersion')?.textContent.trim()})()",
+                      returnByValue:true
+                    }}));
+                    socket.onerror=()=>reject(Error('Cannot inspect the installed app'));
+                    socket.onmessage=e=>{
+                      const msg=JSON.parse(e.data);
+                      if(msg.id===1){clearTimeout(timeout);resolve(msg.result?.result?.value)}
+                    };
+                  });
+                  if (result===process.env.VERSION) {console.log('Settings displays RiVoid '+result);return true}
+                  return false;
+                } finally {socket.close()}
+              };
+              for(let i=0;i<60;i++){if(await check())process.exit(0);await sleep(1000)}
+              throw Error('Installed Settings did not show the expected version');
+          '@ | node --input-type=module
+              if ($LASTEXITCODE -ne 0) { throw 'Settings check failed' }
+            } finally {
+              if (!$app.HasExited) {
+                [void]$app.CloseMainWindow()
+                if (!$app.WaitForExit(8000)) { $app.Kill($true); $app.WaitForExit() }
+              }
+            }
+          }
+          Install-RiVoid
+          Test-RiVoidLaunch
+          Install-RiVoid
+          Test-RiVoidLaunch
+          $uninstallers = @(Get-ChildItem -LiteralPath $folder -Filter 'Uninstall *.exe' -File)
+          if ($uninstallers.Count -ne 1) { throw 'Expected exactly one uninstaller' }
+          $uninstaller = $uninstallers[0].FullName
+          $remove = Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -PassThru -Wait
+          if ($remove.ExitCode -ne 0) { throw "Uninstall exit $($remove.ExitCode)" }
+          for ($i=0; $i -lt 60 -and (Test-Path $exe); $i++) { Start-Sleep 1 }
+          if ((Test-Path $exe) -or (Get-RiVoidRegistration)) { throw 'App still installed' }
+          Write-Output 'Uninstall verified.'
